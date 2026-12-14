@@ -1,0 +1,199 @@
+# Reusable: replaces one non-prod environment's database with prod's newest
+# verified backup (backup.yml's: a dump at dumps/prod-<stamp>.sql.gz with its
+# proof at verified/prod-<stamp>.sql.gz.proof), applies the calling repo's
+# priv/repo/anonymize.sql to it, then migrates. Never prod.
+#
+# The app is stopped (`kamal app stop`), the public schema of its database
+# (the environment's Postgres Kamal accessory) dropped and recreated, the dump
+# replayed, anonymize.sql run, `kamal app exec` runs the migration with the
+# release the environment serves, and the app is started again. A failure
+# leaves the app stopped for investigation.
+#
+# Called by the phoenix plugin's restore caller
+# (plugins/hosting/workflows/restore.yml), pinned to workflows-v1, which
+# publish-workflows.yml moves to main when this changes. Kept here so it can
+# move to a public Code-My-Spec actions repo as it is.
+#
+# The job runs on our own runner (the cms-ci label on cms-ci-1). Secrets come
+# from sops: the GitHub environment's one secret, SOPS_AGE_KEY, decrypts the
+# calling repo's envs/<environment>.enc.env, which holds SSH_PRIVATE_KEY,
+# BOX_HOST, POSTGRES_USER, POSTGRES_DB, what .kamal/secrets reads, and the
+# backup bucket's BACKUP_BUCKET, BACKUP_ENDPOINT, BACKUP_REGION and its key,
+# BACKUP_ACCESS_KEY_ID and BACKUP_SECRET_ACCESS_KEY (else AWS_ACCESS_KEY_ID
+# and AWS_SECRET_ACCESS_KEY, when the app's own keys are the bucket's). Point
+# BACKUP_BUCKET at backup.yml's ANONYMIZED_BUCKET, never prod's own. Every value is masked before
+# any later step, and the decrypted file is deleted whatever happens.
+name: restore
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: The environment to restore prod's newest backup into (never prod)
+        required: true
+        type: string
+      migrate:
+        description: The command, in the app's image, that migrates its database
+        required: false
+        type: string
+        default: bin/migrate
+concurrency:
+  group: environment-${{ inputs.environment }}
+  cancel-in-progress: false
+jobs:
+  restore:
+    if: inputs.environment != 'prod'
+    # Our organisation's repositories run on our own runner; a repository in
+    # anyone else's account runs on a GitHub-hosted one, on its own minutes.
+    runs-on: ${{ github.repository_owner == 'Code-My-Spec' && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    # kamal app exec logs in to ghcr with the run's own token, as deploy.yml does.
+    env:
+      KAMAL_REGISTRY_USERNAME: ${{ github.actor }}
+      KAMAL_REGISTRY_PASSWORD: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      # cms-ci-1 has ruby; kamal is installed only when it is missing.
+      - run: |
+          [ -x "$(command -v kamal)" ] || gem install kamal --no-document || sudo gem install kamal --no-document
+      # A GitHub-hosted runner has no age.
+      - name: age
+        run: |
+          command -v age >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq age; }
+      - name: sops
+        run: |
+          set -euo pipefail
+          version=3.9.4
+          sha=5488e32bc471de7982ad895dd054bbab3ab91c417a118426134551e9626e4e85
+          dir="$RUNNER_TEMP/sops"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/sops" "https://github.com/getsops/sops/releases/download/v${version}/sops-v${version}.linux.amd64"
+          echo "$sha  $dir/sops" | sha256sum -c -
+          chmod +x "$dir/sops"
+          echo "$dir" >> "$GITHUB_PATH"
+      # Every decrypted value (each line of a multi-line one) is masked before
+      # it reaches $GITHUB_ENV, so no later step can print it.
+      - name: secrets from sops
+        env:
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+          DESTINATION: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          decrypted="$RUNNER_TEMP/secrets.json"
+          (umask 077 && sops -d --input-type dotenv --output-type json "envs/$DESTINATION.enc.env" > "$decrypted")
+          jq -r '.[] | tostring | split("\n")[] | select(. != "")' "$decrypted" |
+            while IFS= read -r line; do echo "::add-mask::$line"; done
+          eof="EOF_$(openssl rand -hex 16)"
+          jq -r --arg eof "$eof" 'to_entries[] | "\(.key)<<\($eof)\n\(.value)\n\($eof)"' "$decrypted" >> "$GITHUB_ENV"
+          # Only the key's own line goes on: kamal carries one line into a container.
+          printf 'SOPS_AGE_KEY<<%s\n%s\n%s\n' "$eof" "$(grep '^AGE-SECRET-KEY-' <<<"$SOPS_AGE_KEY")" "$eof" >> "$GITHUB_ENV"
+      - name: ssh
+        run: |
+          mkdir -p ~/.ssh
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          # The runner keeps known_hosts between runs, and its jobs, which run side
+          # by side, share it. A box that was rebuilt, or a name that moved to
+          # another box, has a new key, so the old lines for this host and its
+          # addresses go and the new ones come: in one replace, under a lock, so
+          # no job reads the file without them. Each name and address has plain
+          # lines of its own (never name,address together: other names share an
+          # address, and forgetting one would forget the other's key), which is
+          # also what Kamal's reader wants.
+          host="${BOX_HOST#*@}"
+          ips="$(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)"
+          scan="$(ssh-keyscan "$host" 2>/dev/null | cut -d' ' -f2-)"
+          if [ -n "$scan" ]; then
+            (
+              flock 9
+              new="$(mktemp ~/.ssh/known_hosts.XXXXXX)"
+              # A line an older run wrote for name,address is split first.
+              [ ! -f ~/.ssh/known_hosts ] || awk '/^[|#@]/ || $1 !~ /,/ { print; next }
+                { n = split($1, h, ","); rest = substr($0, length($1) + 1); for (i = 1; i <= n; i++) print h[i] rest }' ~/.ssh/known_hosts > "$new"
+              printf '%s\n' "$host" "$ips" | sort -u | while read -r known; do
+                [ -n "$known" ] || continue
+                # Its plain lines, then (ssh-keygen) any hashed ones.
+                awk -v k="$known" '$1 != k' "$new" > "$new.plain" && mv "$new.plain" "$new"
+                ssh-keygen -R "$known" -f "$new" >/dev/null 2>&1 || true
+                while IFS= read -r key; do printf '%s %s\n' "$known" "$key"; done <<<"$scan" >> "$new"
+              done
+              rm -f "$new.old"
+              chmod 600 "$new"
+              mv "$new" ~/.ssh/known_hosts
+            ) 9> ~/.ssh/known_hosts.lock
+          else
+            echo "::warning::$host gave no host key: known_hosts is left as it is"
+          fi
+      - name: restore, anonymize, migrate
+        env:
+          DESTINATION: ${{ inputs.environment }}
+          MIGRATE: ${{ inputs.migrate }}
+          ANONYMIZE: priv/repo/anonymize.sql
+        run: |
+          set -euo pipefail
+          [ "$DESTINATION" != prod ] || { echo "never restores into prod" >&2; exit 2; }
+          [ -f "$ANONYMIZE" ] || { echo "no $ANONYMIZE: a restore of prod's data is always anonymized" >&2; exit 1; }
+          BACKUP_ACCESS_KEY_ID="${BACKUP_ACCESS_KEY_ID:-${AWS_ACCESS_KEY_ID:-}}"
+          BACKUP_SECRET_ACCESS_KEY="${BACKUP_SECRET_ACCESS_KEY:-${AWS_SECRET_ACCESS_KEY:-}}"
+          for var in BOX_HOST POSTGRES_USER POSTGRES_DB BACKUP_BUCKET BACKUP_ENDPOINT BACKUP_REGION BACKUP_ACCESS_KEY_ID BACKUP_SECRET_ACCESS_KEY; do
+            [ -n "${!var:-}" ] || { echo "$var is not in envs/$DESTINATION.enc.env; refusing to restore" >&2; exit 1; }
+          done
+          # shellcheck disable=SC2016 # $stdin is ruby's
+          service="$(kamal config -d "$DESTINATION" | ruby -ryaml -e 'puts YAML.unsafe_load($stdin.read)[:service]')"
+          pg="$service-postgres"
+          # shellcheck disable=SC2029 # the arguments expand here, on purpose
+          on_box() { ssh "$BOX_HOST" "$@"; }
+          # A box whose database predates Kamal names it after DATABASE_URL's host.
+          db_host="${DATABASE_URL:-}"; db_host="${db_host#*@}"; db_host="${db_host%%[:/]*}"
+          if [ -n "$db_host" ] && on_box docker inspect "$db_host" >/dev/null 2>&1; then pg="$db_host"; fi
+          psql_app() { on_box docker exec -i "$pg" psql -v ON_ERROR_STOP=1 -q -U "$POSTGRES_USER" -d "$POSTGRES_DB"; }
+          sigv4=(--aws-sigv4 "aws:amz:$BACKUP_REGION:s3" --user "$BACKUP_ACCESS_KEY_ID:$BACKUP_SECRET_ACCESS_KEY")
+
+          # The newest proved prod dump: only verified/ counts.
+          # BACKUP_PREFIX: the app's own folder in a bucket it shares.
+          prefix="${BACKUP_PREFIX:-}"
+          [[ "$prefix" =~ ^([A-Za-z0-9_-]+/)?$ ]] || { echo "BACKUP_PREFIX is not one folder name ending in /" >&2; exit 1; }
+          proof="$(curl -sSf "${sigv4[@]}" "$BACKUP_ENDPOINT/$BACKUP_BUCKET?list-type=2&prefix=${prefix}verified/prod-" |
+            grep -o '<Key>[^<]*</Key>' | sed 's#</\{0,1\}Key>##g' | sort | tail -n1)"
+          [ -n "$proof" ] || { echo "no verified prod backup in $BACKUP_BUCKET" >&2; exit 1; }
+          key="${prefix}dumps/$(basename "$proof" .proof)"
+          dump="$RUNNER_TEMP/dump.sql.gz"
+          trap 'rm -f "$dump"' EXIT
+          curl -sSf "${sigv4[@]}" -o "$dump" "$BACKUP_ENDPOINT/$BACKUP_BUCKET/$key"
+          gzip -t "$dump"
+          echo "restoring $key into $DESTINATION"
+
+          # Kamal's own version is this checkout's commit, which need not be
+          # what runs: `app start` with it starts nothing and fails at the
+          # proxy. The version that runs is asked of Kamal, before anything is
+          # touched: with none to start again the restore would leave the app down.
+          version="$(kamal app version -d "$DESTINATION" -q | awk 'NF {v=$NF} END {print v}')"
+          [[ "$version" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::no running $DESTINATION app to restore under: deploy it first" >&2; exit 1; }
+          echo "running version: $version"
+          at=(--version "$version")
+          kamal app stop -d "$DESTINATION" "${at[@]}"
+          echo "DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION \"$POSTGRES_USER\";" | psql_app
+          # vector only where the box's Postgres ships it: an app without it has a plain Postgres.
+          echo "SELECT 'CREATE EXTENSION IF NOT EXISTS vector' FROM pg_available_extensions WHERE name = 'vector' \\gexec" | psql_app
+          gunzip -c "$dump" | psql_app >/dev/null
+          echo "restored"
+          psql_app < "$ANONYMIZE" >/dev/null
+          echo "anonymize.sql ran"
+          kamal app exec -d "$DESTINATION" "${at[@]}" --primary "$MIGRATE"
+          echo "migrated"
+          kamal app start -d "$DESTINATION" "${at[@]}"
+
+          count="SELECT COALESCE(SUM((xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', schemaname, tablename), false, true, '')))[1]::text::bigint), 0) FROM pg_tables WHERE schemaname = 'public';"
+          echo "rows=$(echo "$count" | on_box docker exec -i "$pg" psql -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" | tr -d '[:space:]')"
+      # The runner outlives the job: its ssh-agent, holding the key, goes too.
+      - name: delete decrypted secrets
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/secrets.json"
+          if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null; fi

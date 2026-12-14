@@ -1,0 +1,269 @@
+# Reusable: deploys the calling app to one environment, `kamal deploy` to
+# the named destination (config/deploy.<environment>.yml in the calling repo).
+# kamal-proxy on the box owns :80/:443 and does its own TLS (proxy ssl).
+#
+# Called by the phoenix plugin's deploy caller
+# (plugins/hosting/workflows/deploy.yml), pinned to workflows-v1, which
+# publish-workflows.yml moves to main when this changes. Kept here so it can
+# move to a public Code-My-Spec actions repo as it is.
+#
+# This repo's own deploys run it the way a customer's do: cms-deploy.yml, the
+# plugin's caller installed here, calls it at workflows-v1 (dev on every push
+# to main, uat on every green ci run there), and the server dispatches that
+# caller for prod.
+#
+# The job runs on our own runner (the cms-ci label on cms-ci-1), and reaches
+# the box over ssh. Secrets come from sops: the GitHub environment's one secret,
+# SOPS_AGE_KEY, decrypts the calling repo's envs/<environment>.enc.env. Every
+# value is masked, then exported as an env var of the job, which
+# .kamal/secrets reads (SSH_PRIVATE_KEY among them). The decrypted file is
+# deleted whatever happens.
+name: deploy
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: The environment to deploy (its Kamal destination)
+        required: true
+        type: string
+      version:
+        description: The image version to deploy (empty for the commit's)
+        required: false
+        type: string
+        default: ""
+      commit:
+        description: The commit to check out and deploy (empty for the dispatched one)
+        required: false
+        type: string
+        default: ""
+      prebuilt:
+        description: The commit's image is already in the registry, so pull it (kamal --skip-push)
+        required: false
+        type: boolean
+        default: false
+concurrency:
+  group: environment-${{ inputs.environment }}
+  cancel-in-progress: false
+jobs:
+  # An environment exists once its provisioning has pushed its
+  # envs/<environment>.enc.env. Until then a push (dev) or a green ci (uat)
+  # deploys nothing and the run passes, so a new project's pushes are not red.
+  # A dispatched deploy goes on, and fails naming the missing file.
+  ready:
+    runs-on: ${{ github.repository_owner == 'Code-My-Spec' && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.ready.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+      - name: environment exists
+        id: ready
+        env:
+          DESTINATION: ${{ inputs.environment }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ -f "envs/$DESTINATION.enc.env" ] || [ "$EVENT" = workflow_dispatch ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no envs/$DESTINATION.enc.env yet: $DESTINATION is not provisioned, so nothing deploys"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+  deploy:
+    needs: ready
+    if: needs.ready.outputs.ready == 'true'
+    # Our organisation's repositories run on our own runner; a repository in
+    # anyone else's account runs on a GitHub-hosted one, on its own minutes.
+    runs-on: ${{ github.repository_owner == 'Code-My-Spec' && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 30
+    # contents: write for the prod-<version> tag a prod deploy pushes;
+    # packages: write so Kamal pushes and pulls ghcr with the run's own token.
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    env:
+      KAMAL_REGISTRY_USERNAME: ${{ github.actor }}
+      KAMAL_REGISTRY_PASSWORD: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+      # cms-ci-1 has ruby; kamal is installed only when it is missing.
+      - run: |
+          [ -x "$(command -v kamal)" ] || gem install kamal --no-document || sudo gem install kamal --no-document
+      # A GitHub-hosted runner has no age.
+      - name: age
+        run: |
+          command -v age >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq age; }
+      - name: sops
+        run: |
+          set -euo pipefail
+          version=3.9.4
+          sha=5488e32bc471de7982ad895dd054bbab3ab91c417a118426134551e9626e4e85
+          dir="$RUNNER_TEMP/sops"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/sops" "https://github.com/getsops/sops/releases/download/v${version}/sops-v${version}.linux.amd64"
+          echo "$sha  $dir/sops" | sha256sum -c -
+          chmod +x "$dir/sops"
+          echo "$dir" >> "$GITHUB_PATH"
+      # Every decrypted value (each line of a multi-line one) is masked before
+      # it reaches $GITHUB_ENV, so no later step can print it.
+      - name: secrets from sops
+        env:
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+          DESTINATION: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          decrypted="$RUNNER_TEMP/secrets.json"
+          (umask 077 && sops -d --input-type dotenv --output-type json "envs/$DESTINATION.enc.env" > "$decrypted")
+          jq -r '.[] | tostring | split("\n")[] | select(. != "")' "$decrypted" |
+            while IFS= read -r line; do echo "::add-mask::$line"; done
+          eof="EOF_$(openssl rand -hex 16)"
+          jq -r --arg eof "$eof" 'to_entries[] | "\(.key)<<\($eof)\n\(.value)\n\($eof)"' "$decrypted" >> "$GITHUB_ENV"
+
+          # The customer's secrets, beside the env file's own: each is
+          # envs/<environment>/<NAME>.age, sealed to this environment's key in
+          # the app, decrypted here with SOPS_AGE_KEY (from a file, never a
+          # command line), masked, then exported as NAME.
+          shopt -s nullglob
+          sealed=("envs/$DESTINATION"/*.age)
+          if [ "${#sealed[@]}" -gt 0 ]; then
+            command -v age >/dev/null || { echo "::error::age is not on the runner" >&2; exit 1; }
+            identity="$RUNNER_TEMP/age.identity"
+            trap 'rm -f "$identity"' EXIT
+            (umask 077 && printf '%s\n' "$SOPS_AGE_KEY" > "$identity")
+            for file in "${sealed[@]}"; do
+              name="$(basename "$file" .age)"
+              [[ "$name" =~ ^[A-Z_][A-Z0-9_]*$ ]] || { echo "::error::$file is not a secret's name" >&2; exit 1; }
+              value="$(age -d -i "$identity" "$file")"
+              while IFS= read -r line; do
+                if [ -n "$line" ]; then echo "::add-mask::$line"; fi
+              done <<<"$value"
+              printf '%s<<%s\n%s\n%s\n' "$name" "$eof" "$value" "$eof" >> "$GITHUB_ENV"
+            done
+          fi
+          # Only the key's own line goes on: kamal carries one line into a container.
+          printf 'SOPS_AGE_KEY<<%s\n%s\n%s\n' "$eof" "$(grep '^AGE-SECRET-KEY-' <<<"$SOPS_AGE_KEY")" "$eof" >> "$GITHUB_ENV"
+      - name: ssh
+        run: |
+          mkdir -p ~/.ssh
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+      # Docker on a box that has none (installed only when missing).
+      - name: kamal server bootstrap
+        env:
+          DESTINATION: ${{ inputs.environment }}
+        run: kamal server bootstrap -d "$DESTINATION"
+      # The build is its own step, before the swap: a build that fails stops
+      # the job here with its own error, and no swap runs. A prebuilt deploy
+      # builds nothing. kamal logs in to ghcr with the run's own token; set on
+      # each step, so no value from the sops file can stand in for it.
+      - name: kamal build
+        if: ${{ !inputs.prebuilt }}
+        env:
+          KAMAL_REGISTRY_USERNAME: ${{ github.actor }}
+          KAMAL_REGISTRY_PASSWORD: ${{ github.token }}
+          DESTINATION: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit || github.sha }}
+        run: kamal build push -d "$DESTINATION" --version "${VERSION:-${COMMIT::12}}"
+      # The build is complete only once its image reads back from the registry
+      # whole, carrying the service label kamal checks at the swap. A push can
+      # land before the readback does (issue deploy-swap-waits-for-build: the
+      # swap inspected an intermediate manifest and was refused with "missing
+      # the service label"), so this waits for it, and fails, swapping nothing,
+      # when it never comes.
+      - name: image readback
+        env:
+          KAMAL_REGISTRY_USERNAME: ${{ github.actor }}
+          KAMAL_REGISTRY_PASSWORD: ${{ github.token }}
+          DESTINATION: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit || github.sha }}
+        run: |
+          set -euo pipefail
+          version="${VERSION:-${COMMIT::12}}"
+          {
+            read -r image
+            read -r service
+          } < <(kamal config -d "$DESTINATION" --version "$version" | ruby -ryaml -e '
+            c = YAML.safe_load(STDIN.read, permitted_classes: [Symbol])
+            puts c[:absolute_image], c[:service_with_version].delete_suffix("-#{c[:version]}")
+          ')
+          kamal registry login -d "$DESTINATION" --skip-remote
+          label=""
+          for _ in $(seq "${READBACK_TRIES:-120}"); do
+            label="$(docker buildx imagetools inspect "$image" --format '{{json .Image}}' 2>/dev/null |
+              jq -r 'if has("config") then .config.Labels.service // empty else [.[] | .config.Labels.service // empty] | first // empty end' || true)"
+            if [ "$label" = "$service" ]; then
+              echo "→ $image reads back whole, labelled service=$service"
+              exit 0
+            fi
+            sleep "${READBACK_INTERVAL:-5}"
+          done
+          echo "::error::the build of $image never completed: its image does not read back labelled service=$service (last: ${label:-no label}), so no swap runs" >&2
+          exit 1
+      # Only now, the image whole in the registry, does kamal pull it and swap.
+      - name: kamal deploy
+        env:
+          KAMAL_REGISTRY_USERNAME: ${{ github.actor }}
+          KAMAL_REGISTRY_PASSWORD: ${{ github.token }}
+          DESTINATION: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit || github.sha }}
+        run: kamal deploy -d "$DESTINATION" --version "${VERSION:-${COMMIT::12}}" --skip-push
+      # A prod release (John, 2026-11-25): the deployed build's version is its
+      # commit's v tag, which ci pushed on green. Once the proxy host's /health
+      # answers with it, the build is released: tag prod-<version>, so the
+      # next build's version bumps the minor (scripts/version.sh).
+      - name: tag the prod release
+        if: inputs.environment == 'prod'
+        env:
+          DESTINATION: ${{ inputs.environment }}
+          COMMIT: ${{ inputs.commit || github.sha }}
+        run: |
+          # --force: publish-workflows moves workflows-v1, and a runner keeps the old one.
+          git fetch --quiet --depth=1 --tags --force origin
+          tag="$(git tag --points-at "$COMMIT" -l 'v[0-9]*' --sort=-v:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found = 1 }')"
+          if [ -z "$tag" ]; then
+            echo "::warning::$COMMIT has no v tag (not a green ci build), so no prod release is tagged"
+            exit 0
+          fi
+          version="${tag#v}"
+          if [ -n "$(git tag -l "prod-$version")" ]; then
+            echo "→ prod-$version is already tagged"
+            exit 0
+          fi
+          host="$(ruby -rerb -ryaml -e '
+            conf = ->(f) { File.exist?(f) ? (YAML.safe_load(ERB.new(File.read(f)).result, aliases: true) || {}) : {} }
+            host = ->(c) { p = c["proxy"] || {}; p["host"] || Array(p["hosts"]).first }
+            puts host.(conf.("config/deploy.#{ARGV[0]}.yml")) || host.(conf.("config/deploy.yml"))
+          ' "$DESTINATION")"
+          [ -n "$host" ] || { echo "no proxy host in config/deploy.yml for /health" >&2; exit 1; }
+          for _ in $(seq 60); do
+            answered="$(curl -fsS --max-time 10 "https://$host/health" | ruby -rjson -e "puts JSON.parse(STDIN.read)['version']" || true)"
+            if [ "$answered" = "$version" ]; then
+              git tag "prod-$version" "$COMMIT"
+              git push origin "refs/tags/prod-$version"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "https://$host/health never answered version $version (last: ${answered:-nothing})" >&2
+          exit 1
+      # The runner outlives the job: its ssh-agent, holding the key, goes too.
+      - name: delete decrypted secrets
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/secrets.json" "$RUNNER_TEMP/age.identity"
+          if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null; fi
+          # kamal logged the runner's shared docker config in to ghcr with this run's
+          # token; once it expires, any later pull from ghcr on the box is denied.
+          docker logout ghcr.io >/dev/null 2>&1 || true

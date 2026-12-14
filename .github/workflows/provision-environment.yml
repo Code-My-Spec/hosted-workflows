@@ -1,0 +1,504 @@
+# Reusable: provisions one environment of the calling app from nothing, all
+# by Kamal over ssh, with no hand steps and no systemd units: Docker on the
+# box (`kamal server bootstrap`), the docker networks the destination names,
+# kamal-proxy (`kamal proxy boot`, which owns :80/:443 and does the TLS the
+# destination's proxy ssl asks for), then the destination's accessories
+# (config/deploy.<environment>.yml in the calling repo). deploy.yml then
+# serves the app through kamal-proxy.
+#
+# Called by the phoenix plugin's provision-environment caller
+# (plugins/hosting/workflows/provision-environment.yml), pinned to
+# workflows-v1, which publish-workflows.yml moves to main when this changes.
+# Kept here so it can move to a public Code-My-Spec actions repo as it is.
+#
+# The job runs on our own runner (the cms-ci label on cms-ci-1). Secrets come
+# from sops: the GitHub environment's one secret, SOPS_AGE_KEY, decrypts the
+# calling repo's envs/<environment>.enc.env. Every value is masked, then
+# exported as an env var of the job, which .kamal/secrets reads:
+# SSH_PRIVATE_KEY, BOX_HOST (the box when the `box` input is empty) and what
+# the accessories need. The decrypted file is deleted whatever happens.
+name: provision-environment
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: The environment to provision (its Kamal destination)
+        required: true
+        type: string
+      box:
+        description: The box to set up, user@host (empty for the environment's BOX_HOST)
+        required: false
+        type: string
+        default: ""
+      host:
+        description: The hostname to serve on, for a caller's own server and domain (empty for <environment>.<repo>.codemyspec.com on a hosted box)
+        required: false
+        type: string
+        default: ""
+      revoke:
+        description: A public key CodeMySpec once put on the box, taken off once the deploy key opens it (empty for none)
+        required: false
+        type: string
+        default: ""
+concurrency:
+  group: environment-${{ inputs.environment }}
+  cancel-in-progress: false
+jobs:
+  provision:
+    # Our organisation's repositories run on our own runner; a repository in
+    # anyone else's account runs on a GitHub-hosted one, on its own minutes.
+    runs-on: ${{ github.repository_owner == 'Code-My-Spec' && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 60
+    permissions:
+      # A new environment's envs/<environment>.enc.env is pushed to the branch.
+      contents: write
+      id-token: write
+      # kamal logs in to ghcr (proxy and accessory boot) with the run's own token.
+      packages: read
+    env:
+      KAMAL_REGISTRY_USERNAME: ${{ github.actor }}
+      KAMAL_REGISTRY_PASSWORD: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      # cms-ci-1 has ruby; kamal is installed only when it is missing.
+      - run: |
+          [ -x "$(command -v kamal)" ] || gem install kamal --no-document || sudo gem install kamal --no-document
+      # A GitHub-hosted runner has no age.
+      - name: age
+        run: |
+          command -v age-keygen >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq age; }
+      - name: sops
+        run: |
+          set -euo pipefail
+          version=3.9.4
+          sha=5488e32bc471de7982ad895dd054bbab3ab91c417a118426134551e9626e4e85
+          dir="$RUNNER_TEMP/sops"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/sops" "https://github.com/getsops/sops/releases/download/v${version}/sops-v${version}.linux.amd64"
+          echo "$sha  $dir/sops" | sha256sum -c -
+          chmod +x "$dir/sops"
+          echo "$dir" >> "$GITHUB_PATH"
+      # Every decrypted value (each line of a multi-line one) is masked before
+      # it reaches $GITHUB_ENV, so no later step can print it. A new
+      # environment has no file yet: the next step makes it.
+      - name: secrets from sops
+        env:
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+          DESTINATION: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          [ -f "envs/$DESTINATION.enc.env" ] || { echo "no envs/$DESTINATION.enc.env yet: a new environment"; exit 0; }
+          decrypted="$RUNNER_TEMP/secrets.json"
+          (umask 077 && sops -d --input-type dotenv --output-type json "envs/$DESTINATION.enc.env" > "$decrypted")
+          jq -r '.[] | tostring | split("\n")[] | select(. != "")' "$decrypted" |
+            while IFS= read -r line; do echo "::add-mask::$line"; done
+          eof="EOF_$(openssl rand -hex 16)"
+          jq -r --arg eof "$eof" 'to_entries[] | "\(.key)<<\($eof)\n\(.value)\n\($eof)"' "$decrypted" >> "$GITHUB_ENV"
+          # Only the key's own line goes on: kamal carries one line into a container.
+          printf 'SOPS_AGE_KEY<<%s\n%s\n%s\n' "$eof" "$(grep '^AGE-SECRET-KEY-' <<<"$SOPS_AGE_KEY")" "$eof" >> "$GITHUB_ENV"
+      # A new environment (no envs/<environment>.enc.env yet) gets, from this
+      # step alone: the A record of its DEPLOY_HOST pointing at the box, a fresh
+      # age key, its deploy inputs encrypted to that key in
+      # envs/<environment>.enc.env (with its .sops.yaml rule), the key as the
+      # GitHub environment's SOPS_AGE_KEY, and the file committed to the branch.
+      # The secret is set before the file is pushed, so a failure never leaves
+      # a committed file on a key no secret holds; a run that stops earlier
+      # leaves no file, and the next run starts again.
+      #
+      # The Action's own secrets come from sops: envs/provision.enc.env
+      # (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID; BOX_HOST and DATABASE_HOST
+      # of the box), sealed to the repository's key. That key is the repository
+      # secret PROVISION_AGE_KEY: an environment keyed on the Servers page has
+      # its own SOPS_AGE_KEY, which shadows the repository's in this job. A
+      # repository with no PROVISION_AGE_KEY falls back to SOPS_AGE_KEY, which
+      # is the repository's only while the environment has no key of its own.
+      # Every value is masked, reaches commands on stdin, in a file or in their
+      # environment, never on a command line, and the scratch directory is
+      # deleted whatever happens.
+      - name: new environment
+        env:
+          SOPS_AGE_KEY: ${{ secrets.SOPS_AGE_KEY }}
+          PROVISION_AGE_KEY: ${{ secrets.PROVISION_AGE_KEY }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DESTINATION: ${{ inputs.environment }}
+          BOX: ${{ inputs.box }}
+          HOST: ${{ inputs.host }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          file="envs/$DESTINATION.enc.env"
+          if [ -f "$file" ]; then echo "$file exists: its key is kept"; exit 0; fi
+          [[ "$DESTINATION" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || { echo "::error::bad environment name" >&2; exit 1; }
+          command -v age-keygen >/dev/null || { echo "::error::age-keygen is not on the runner" >&2; exit 1; }
+          work="$RUNNER_TEMP/new-environment"
+          rm -rf "$work"
+          (umask 077 && mkdir -p "$work")
+          trap 'rm -rf "$work"' EXIT
+
+          repo="${REPO#*/}"
+          slug="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+          under="${slug//-/_}"
+
+          if [ -n "${HOST:-}" ]; then
+            # The caller's own server and domain: the box is the one given,
+            # the hostname is theirs, and its DNS record is theirs to point
+            # at the box. Nothing of ours is read or written.
+            [[ "$HOST" =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]] || { echo "::error::bad host" >&2; exit 1; }
+            box="${BOX:-}"
+            [ -n "$box" ] || { echo "::error::no box: give the box input" >&2; exit 1; }
+            deploy_host="$HOST"
+            ip="${box#*@}"
+            if ! getent ahostsv4 "$deploy_host" | awk '{print $1}' | grep -qxF "$ip"; then
+              echo "::warning::$deploy_host does not resolve to $ip yet: point its A record at the box, or the deploy gets no certificate"
+            fi
+          else
+            # The Action's own secrets, with the repository's key.
+            (umask 077 && SOPS_AGE_KEY="${PROVISION_AGE_KEY:-$SOPS_AGE_KEY}" \
+              sops -d --input-type dotenv --output-type json envs/provision.enc.env > "$work/provision.json") ||
+              { echo "::error::envs/provision.enc.env does not decrypt: set the repository secret PROVISION_AGE_KEY to the key it is sealed to" >&2; exit 1; }
+            jq -r '.[] | tostring | split("\n")[] | select(. != "")' "$work/provision.json" |
+              while IFS= read -r line; do echo "::add-mask::$line"; done
+            own() { jq -r --arg k "$1" '.[$k] // empty' "$work/provision.json"; }
+            box="${BOX:-$(own BOX_HOST)}"
+            database_host="$(own DATABASE_HOST)"
+            [ -n "$box" ] || { echo "::error::no box: give the box input or BOX_HOST in envs/provision.enc.env" >&2; exit 1; }
+            [ -n "$(own CLOUDFLARE_API_TOKEN)" ] && [ -n "$(own CLOUDFLARE_ZONE_ID)" ] ||
+              { echo "::error::envs/provision.enc.env has no CLOUDFLARE_API_TOKEN or CLOUDFLARE_ZONE_ID" >&2; exit 1; }
+
+            deploy_host="$DESTINATION.$slug.codemyspec.com"
+
+            # DNS: the A record of DEPLOY_HOST points at the box, made or moved
+            # only when it differs. The token reaches curl in a header file.
+            ip="${box#*@}"
+            (umask 077 && printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$(own CLOUDFLARE_API_TOKEN)" > "$work/dns.headers")
+            records="https://api.cloudflare.com/client/v4/zones/$(own CLOUDFLARE_ZONE_ID)/dns_records"
+            dns() { curl -fsS -H @"$work/dns.headers" "$@"; }
+            found="$(dns -G "$records" --data-urlencode type=A --data-urlencode "name=$deploy_host")"
+            record="$(jq -r '.result[0].id // empty' <<<"$found")"
+            current="$(jq -r '.result[0].content // empty' <<<"$found")"
+            body="$(jq -nc --arg name "$deploy_host" --arg ip "$ip" '{type: "A", name: $name, content: $ip, ttl: 60, proxied: false}')"
+            if [ -z "$record" ]; then
+              dns -X POST "$records" --data "$body" >/dev/null && echo "DNS: $deploy_host created"
+            elif [ "$current" != "$ip" ]; then
+              dns -X PATCH "$records/$record" --data "$body" >/dev/null && echo "DNS: $deploy_host updated"
+            else
+              echo "DNS: $deploy_host unchanged"
+            fi
+          fi
+
+          # The environment's own age key: the app makes it (Make key on the
+          # Servers page) and sets it as the GitHub environment's SOPS_AGE_KEY,
+          # the one this job sees. None is made here: our runner has no gh to
+          # set one with.
+          (umask 077 && printf '%s\n' "${SOPS_AGE_KEY:-}" | grep '^AGE-SECRET-KEY-' > "$work/age.secret") ||
+            { echo "::error::$DESTINATION has no key: make it on the Servers page (Make key), then provision again" >&2; exit 1; }
+          echo "::add-mask::$(cat "$work/age.secret")"
+          recipient="$(age-keygen -y "$work/age.secret")"
+
+          # The deploy inputs: the deploy key (its public half is authorized
+          # on the box by the ssh step), the host, the database and, for dev,
+          # the telemetry server's and the box's.
+          # An environment secret DEPLOY_SSH_KEY (the app's, whose public half
+          # the server was made with) is the deploy key; else a new one.
+          if [ -n "${DEPLOY_SSH_KEY:-}" ]; then
+            (umask 077 && printf '%s\n' "$DEPLOY_SSH_KEY" > "$work/deploy_key")
+          else
+            ssh-keygen -q -t ed25519 -N "" -C "$repo-$DESTINATION-deploy" -f "$work/deploy_key"
+          fi
+          password() { openssl rand -base64 "$1" | tr '+/' '-_' | tr -d '=\n'; }
+          postgres_password="$(password 32)"
+          {
+            printf 'SSH_PRIVATE_KEY=%s\n' "$(awk '{printf "%s\\n", $0}' "$work/deploy_key")"
+            printf 'DEPLOY_HOST=%s\n' "$deploy_host"
+            printf 'POSTGRES_USER=%s\n' "$under"
+            printf 'POSTGRES_DB=%s\n' "${under}_$DESTINATION"
+            printf 'POSTGRES_PASSWORD=%s\n' "$postgres_password"
+            if [ -n "${HOST:-}" ]; then
+              # Their own box holds its own Postgres: the destination's
+              # postgres accessory, <service>-postgres on kamal's network.
+              service="$(sed -n 's/^service: *//p' config/deploy.yml | head -1)"
+              [[ "$service" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::config/deploy.yml names no service" >&2; exit 1; }
+              printf 'BOX_HOST=%s\n' "$box"
+              printf 'CMS_OWN_SERVER=1\n'
+              printf 'DATABASE_URL=ecto://%s:%s@%s-postgres:5432/%s\n' "$under" "$postgres_password" "$service" "${under}_$DESTINATION"
+              printf 'SECRET_KEY_BASE=%s\n' "$(password 48)"
+            elif [ "$DESTINATION" = dev ]; then
+              printf 'CLICKHOUSE_PASSWORD=%s\n' "$(password 32)"
+              # The one telemetry server's collector, on the dev box's kamal
+              # network (config/deploy.dev.yml); no app has a collector of its own.
+              printf 'OTEL_EXPORTER_OTLP_ENDPOINT=http://code_my_spec_dev-otel-collector:4318\n'
+              printf 'OTEL_RESOURCE_ATTRIBUTES=deployment.environment=%s,service.namespace=%s\n' "$DESTINATION" "$under"
+              printf 'BOX_HOST=%s\n' "$box"
+              printf 'CMS_REGISTRY_SERVER=ghcr.io\n'
+              if [ -n "$database_host" ]; then
+                printf 'DATABASE_URL=ecto://%s:%s@%s:5432/%s\n' "$under" "$postgres_password" "$database_host" "${under}_$DESTINATION"
+              fi
+              printf 'SECRET_KEY_BASE=%s\n' "$(password 48)"
+            fi
+          } > "$work/plain.env"
+
+          # The .sops.yaml rule for the file names the new key; every other
+          # rule is kept.
+          # shellcheck disable=SC2016 # ARGV is ruby's
+          ruby -ryaml -e '
+            path, env, recipient = ARGV
+            doc = File.exist?(path) ? (YAML.safe_load(File.read(path)) || {}) : {}
+            rules = (doc["creation_rules"] ||= [])
+            regex = "envs/#{env}\\.enc\\.env$"
+            rule = rules.find { |r| r["path_regex"] == regex }
+            if rule then rule["age"] = recipient else rules << {"path_regex" => regex, "age" => recipient} end
+            File.write(path, doc.to_yaml)' .sops.yaml "$DESTINATION" "$recipient"
+          mkdir -p envs
+          sops -e --filename-override "$file" --input-type dotenv --output-type dotenv "$work/plain.env" > "envs/$DESTINATION.enc.env" ||
+            { rm -f "$file"; exit 1; }
+
+          git add .sops.yaml "$file"
+          git -c user.name=provision-environment -c user.email=provision-environment@users.noreply.github.com \
+            commit -q -m "provision $DESTINATION: $file"
+          git push -q origin "HEAD:$REF"
+
+          # The later steps get the new file's values, decrypted with the new
+          # key and masked as "secrets from sops" does, and the key itself.
+          SOPS_AGE_KEY="$(cat "$work/age.secret")"
+          export SOPS_AGE_KEY
+          decrypted="$RUNNER_TEMP/secrets.json"
+          (umask 077 && sops -d --input-type dotenv --output-type json "$file" > "$decrypted")
+          jq -r '.[] | tostring | split("\n")[] | select(. != "")' "$decrypted" |
+            while IFS= read -r line; do echo "::add-mask::$line"; done
+          eof="EOF_$(openssl rand -hex 16)"
+          jq -r --arg eof "$eof" 'to_entries[] | "\(.key)<<\($eof)\n\(.value)\n\($eof)"' "$decrypted" >> "$GITHUB_ENV"
+          # Only the key's own line goes on: kamal carries one line into a container.
+          printf 'SOPS_AGE_KEY<<%s\n%s\n%s\n' "$eof" "$(grep '^AGE-SECRET-KEY-' <<<"$SOPS_AGE_KEY")" "$eof" >> "$GITHUB_ENV"
+      # A dev placement whose env file predates them (an app provisioned
+      # before Main's call on 11-25) gets the box host, the registry and the
+      # one telemetry server's collector added to envs/dev.enc.env, which the
+      # deploy exports as the app's Kamal env. Values the file has are kept;
+      # the file stays on its own key, and is committed only when it changed.
+      - name: placement inputs
+        if: inputs.host == ''
+        env:
+          DESTINATION: ${{ inputs.environment }}
+          BOX: ${{ inputs.box }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [ "$DESTINATION" = dev ] || exit 0
+          file="envs/$DESTINATION.enc.env"
+          repo="${REPO#*/}"
+          slug="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+          under="${slug//-/_}"
+          want=()
+          if [ -z "${BOX_HOST:-}" ] && [ -n "$BOX" ]; then want+=("BOX_HOST=$BOX"); fi
+          [ -n "${CMS_REGISTRY_SERVER:-}" ] || want+=("CMS_REGISTRY_SERVER=ghcr.io")
+          [ -n "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ] || want+=("OTEL_EXPORTER_OTLP_ENDPOINT=http://code_my_spec_dev-otel-collector:4318")
+          [ -n "${OTEL_RESOURCE_ATTRIBUTES:-}" ] ||
+            want+=("OTEL_RESOURCE_ATTRIBUTES=deployment.environment=$DESTINATION,service.namespace=$under")
+          if [ "${#want[@]}" = 0 ]; then echo "$file has its placement inputs"; exit 0; fi
+          work="$RUNNER_TEMP/placement-inputs"
+          rm -rf "$work"
+          (umask 077 && mkdir -p "$work")
+          trap 'rm -rf "$work"' EXIT
+          (umask 077 && sops -d --input-type dotenv --output-type dotenv "$file" > "$work/plain.env")
+          printf '%s\n' "${want[@]}" >> "$work/plain.env"
+          sops -e --filename-override "$file" --input-type dotenv --output-type dotenv "$work/plain.env" > "$work/enc.env"
+          mv "$work/enc.env" "$file"
+          printf '%s\n' "${want[@]}" >> "$GITHUB_ENV"
+          git add "$file"
+          git -c user.name=provision-environment -c user.email=provision-environment@users.noreply.github.com \
+            commit -q -m "provision $DESTINATION: placement inputs in $file"
+          git push -q origin "HEAD:$REF"
+          printf 'added to %s: %s\n' "$file" "$(printf '%s\n' "${want[@]}" | cut -d= -f1 | paste -sd' ' -)"
+      - name: ssh
+        id: box
+        env:
+          BOX: ${{ inputs.box }}
+          DESTINATION: ${{ inputs.environment }}
+          REVOKE: ${{ inputs.revoke }}
+        run: |
+          box="${BOX:-${BOX_HOST:-}}"
+          [ -n "$box" ] || { echo "no box: give the box input or BOX_HOST in envs/$DESTINATION.enc.env" >&2; exit 1; }
+          mkdir -p ~/.ssh
+          # The runner keeps known_hosts between runs, and its jobs, which run side
+          # by side, share it. A box that was rebuilt, or a name that moved to
+          # another box, has a new key, so the old lines for this host and its
+          # addresses go and the new ones come: in one replace, under a lock, so
+          # no job reads the file without them. Each name and address has plain
+          # lines of its own (never name,address together: other names share an
+          # address, and forgetting one would forget the other's key), which is
+          # also what Kamal's reader wants.
+          host="${box#*@}"
+          ips="$(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)"
+          scan="$(ssh-keyscan "$host" 2>/dev/null | cut -d' ' -f2-)"
+          if [ -n "$scan" ]; then
+            (
+              flock 9
+              new="$(mktemp ~/.ssh/known_hosts.XXXXXX)"
+              # A line an older run wrote for name,address is split first.
+              [ ! -f ~/.ssh/known_hosts ] || awk '/^[|#@]/ || $1 !~ /,/ { print; next }
+                { n = split($1, h, ","); rest = substr($0, length($1) + 1); for (i = 1; i <= n; i++) print h[i] rest }' ~/.ssh/known_hosts > "$new"
+              printf '%s\n' "$host" "$ips" | sort -u | while read -r known; do
+                [ -n "$known" ] || continue
+                # Its plain lines, then (ssh-keygen) any hashed ones.
+                awk -v k="$known" '$1 != k' "$new" > "$new.plain" && mv "$new.plain" "$new"
+                ssh-keygen -R "$known" -f "$new" >/dev/null 2>&1 || true
+                while IFS= read -r key; do printf '%s %s\n' "$known" "$key"; done <<<"$scan" >> "$new"
+              done
+              rm -f "$new.old"
+              chmod 600 "$new"
+              mv "$new" ~/.ssh/known_hosts
+            ) 9> ~/.ssh/known_hosts.lock
+          else
+            echo "::warning::$host gave no host key: known_hosts is left as it is"
+          fi
+          # The deploy key's public half is authorized on the box, by the
+          # runner's own access, when the box does not take the key yet (an
+          # environment the app has just given its key). Only the public half
+          # travels, on stdin.
+          key="$RUNNER_TEMP/deploy_key"
+          (umask 077 && printf '%s\n' "$SSH_PRIVATE_KEY" > "$key")
+          if ! ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$key" "$box" true 2>/dev/null; then
+            # shellcheck disable=SC2016 # runs on the box
+            ssh-keygen -y -f "$key" | ssh -o BatchMode=yes "$box" \
+              'read -r k; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; grep -qxF "$k" ~/.ssh/authorized_keys || printf "%s\n" "$k" >> ~/.ssh/authorized_keys' || {
+              echo "::error::$box does not take this environment's deploy key. Add this line to ~/.ssh/authorized_keys on the box, then provision again: $(ssh-keygen -y -f "$key")" >&2
+              rm -f "$key"
+              exit 1
+            }
+          fi
+          # The deploy key opens the box, so a key CodeMySpec once put there
+          # (the revoke input) comes off: by its key material, whatever its
+          # comment, and never the deploy key itself.
+          revoke="$(awk '{print $2}' <<<"${REVOKE:-}")"
+          if [ -n "$revoke" ] && [ "$revoke" != "$(ssh-keygen -y -f "$key" | awk '{print $2}')" ]; then
+            # shellcheck disable=SC2016 # runs on the box
+            printf '%s\n' "$revoke" | ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$key" "$box" \
+              'read -r k; f=~/.ssh/authorized_keys; if grep -qF "$k" "$f"; then grep -vF "$k" "$f" > "$f.new"; chmod 600 "$f.new"; mv "$f.new" "$f"; echo "took CodeMySpec'"'"'s key off this server"; fi'
+          fi
+          rm -f "$key"
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          echo "box=$box" >> "$GITHUB_OUTPUT"
+      # Docker on a box that has none (installed only when missing).
+      - name: docker
+        env:
+          DESTINATION: ${{ inputs.environment }}
+        run: kamal server bootstrap -d "$DESTINATION"
+      # Every docker network the destination's servers and accessories name,
+      # created only when missing.
+      - name: networks
+        env:
+          DESTINATION: ${{ inputs.environment }}
+          BOX: ${{ steps.box.outputs.box }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016 # ARGV is ruby's
+          networks="$(ruby -rkamal -e '
+            config = Kamal::Configuration.create_from(config_file: Pathname.new("config/deploy.yml"), destination: ARGV[0])
+            found = []
+            walk = lambda do |node|
+              case node
+              when Hash then node.each { |k, v| k.to_s == "network" && v.is_a?(String) ? found << v : walk.call(v) }
+              when Array then node.each { |v| walk.call(v) }
+              end
+            end
+            walk.call(config.raw_config.to_h)
+            puts found.uniq' "$DESTINATION")"
+          # Kamal attaches every container to kamal; each network named here is a
+          # second one, which docker run refuses below API 1.44 (Docker 25).
+          api="$(ssh "$BOX" docker version --format "{{.Server.APIVersion}}")"
+          if [ -n "$networks" ] && [ "$(printf "%s\n1.44\n" "$api" | sort -V | head -1)" != "1.44" ]; then
+            echo "::error::Docker API $api on $BOX cannot attach a second network ($networks); upgrade Docker to 25+ or drop the network option" >&2
+            exit 1
+          fi
+          for network in $networks; do
+            # shellcheck disable=SC2029 # the name expands here, on purpose
+            ssh "$BOX" "docker network inspect $network >/dev/null 2>&1 || docker network create $network"
+          done
+      # kamal-proxy on :80/:443; it gets the certificate for each app whose
+      # destination sets proxy ssl when that app is deployed.
+      # kamal-proxy needs :80/:443; anything else holding them fails here, by name.
+      - name: ports free for kamal-proxy
+        env:
+          BOX: ${{ steps.box.outputs.box }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016 # runs on the box
+          held="$(ssh "$BOX" 'docker ps -q --filter name=^kamal-proxy$ | grep -q . || ss -ltnpH "( sport = :80 or sport = :443 )"' || true)"
+          if [ -n "$held" ]; then
+            echo "::error:::80/:443 on $BOX are held by something other than kamal-proxy; stop it first:" >&2
+            echo "$held" >&2
+            exit 1
+          fi
+      - name: kamal-proxy
+        env:
+          DESTINATION: ${{ inputs.environment }}
+        run: kamal proxy boot -d "$DESTINATION"
+      # Only the accessories the destination defines (an environment owns its
+      # own), and only those not already running, so a second pass changes
+      # nothing.
+      - name: accessories
+        id: accessories
+        env:
+          DESTINATION: ${{ inputs.environment }}
+          BOX: ${{ steps.box.outputs.box }}
+        run: |
+          set -euo pipefail
+          booted=""
+          # shellcheck disable=SC2016 # $stdin and ARGV are ruby's
+          service="$(kamal config -d "$DESTINATION" | ruby -ryaml -e 'puts YAML.unsafe_load($stdin.read)[:service]')"
+          # shellcheck disable=SC2016
+          accessories="$(ruby -rkamal -e 'puts Kamal::Configuration.create_from(config_file: Pathname.new("config/deploy.yml"), destination: ARGV[0]).accessories.map(&:name)' "$DESTINATION")"
+          for accessory in $accessories; do
+            # shellcheck disable=SC2029 # the name expands here, on purpose
+            if [ -n "$(ssh "$BOX" docker ps -q --filter "name=^$service-$accessory\$")" ]; then
+              echo "$accessory already running"
+            else
+              kamal accessory boot "$accessory" -d "$DESTINATION"
+              booted="$booted $accessory"
+            fi
+          done
+          echo "booted=${booted# }" >> "$GITHUB_OUTPUT"
+      # The app's role and database in the box's one Postgres, the server
+      # DATABASE_URL names (on our dev box, code_my_spec_dev-postgres), made
+      # when missing and the role kept to DATABASE_URL's password, so a second
+      # pass changes nothing. User, password and database come from
+      # DATABASE_URL, what the app connects with: older env files hold no
+      # POSTGRES_USER or POSTGRES_DB. Every value reaches psql on stdin, never
+      # on a command line.
+      # (Their own box's Postgres makes its role and database itself, from the
+      # accessory's POSTGRES_USER, POSTGRES_PASSWORD and POSTGRES_DB.)
+      - name: database
+        if: env.DATABASE_URL != '' && inputs.host == ''
+        env:
+          BOX: ${{ steps.box.outputs.box }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016 # ENV is ruby's
+          server="$(ruby -ruri -e 'puts URI(ENV.fetch("DATABASE_URL")).host')"
+          [[ "$server" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "::error::DATABASE_URL names no Postgres server" >&2; exit 1; }
+          {
+            # shellcheck disable=SC2016 # ENV is ruby's
+            ruby -ruri -e 'u = URI(ENV.fetch("DATABASE_URL")); db = u.path.delete_prefix("/")
+              abort "DATABASE_URL names no user, password or database" if [u.user, u.password, db].any? { _1.to_s.empty? }
+              puts "\\set app_user #{URI.decode_www_form_component(u.user)}", "\\set app_pass #{URI.decode_www_form_component(u.password)}", "\\set app_db #{db}"'
+            cat <<'SQL'
+          SELECT format('CREATE ROLE %I LOGIN', :'app_user') WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_user') \gexec
+          SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', :'app_user', :'app_pass') \gexec
+          SELECT format('CREATE DATABASE %I OWNER %I', :'app_db', :'app_user') WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'app_db') \gexec
+          SQL
+          } | ssh "$BOX" docker exec -i "$server" sh -c "'psql -q -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d postgres'" >/dev/null
+          echo "the app's database on $server"
+      # The runner outlives the job: its ssh-agent, holding the key, goes too.
+      - name: delete decrypted secrets
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/secrets.json"
+          if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null; fi
+          # kamal logged the runner's shared docker config in to ghcr with this run's
+          # token; once it expires, any later pull from ghcr on the box is denied.
+          docker logout ghcr.io >/dev/null 2>&1 || true
