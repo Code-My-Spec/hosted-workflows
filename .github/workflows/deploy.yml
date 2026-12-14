@@ -50,7 +50,7 @@ jobs:
   # deploys nothing and the run passes, so a new project's pushes are not red.
   # A dispatched deploy goes on, and fails naming the missing file.
   ready:
-    runs-on: ${{ github.repository_owner == 'Code-My-Spec' && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository_owner == 'Code-My-Spec' || vars.CMS_CI_RUNNERS == 'true') && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -75,9 +75,11 @@ jobs:
   deploy:
     needs: ready
     if: needs.ready.outputs.ready == 'true'
-    # Our organisation's repositories run on our own runner; a repository in
-    # anyone else's account runs on a GitHub-hosted one, on its own minutes.
-    runs-on: ${{ github.repository_owner == 'Code-My-Spec' && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
+    # Our organisation's repositories run on our own runner, and so does an
+    # organisation that has our runners and says so (its CMS_CI_RUNNERS
+    # variable is true); a repository in anyone else's account runs on a
+    # GitHub-hosted one, on its own minutes.
+    runs-on: ${{ (github.repository_owner == 'Code-My-Spec' || vars.CMS_CI_RUNNERS == 'true') && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 30
     # contents: write for the prod-<version> tag a prod deploy pushes;

@@ -37,9 +37,11 @@ concurrency:
   cancel-in-progress: false
 jobs:
   backup:
-    # Our organisation's repositories run on our own runner; a repository in
-    # anyone else's account runs on a GitHub-hosted one, on its own minutes.
-    runs-on: ${{ github.repository_owner == 'Code-My-Spec' && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
+    # Our organisation's repositories run on our own runner, and so does an
+    # organisation that has our runners and says so (its CMS_CI_RUNNERS
+    # variable is true); a repository in anyone else's account runs on a
+    # GitHub-hosted one, on its own minutes.
+    runs-on: ${{ (github.repository_owner == 'Code-My-Spec' || vars.CMS_CI_RUNNERS == 'true') && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 60
     permissions:
