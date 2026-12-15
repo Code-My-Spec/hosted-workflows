@@ -108,9 +108,13 @@ jobs:
       # a committed file on a key no secret holds; a run that stops earlier
       # leaves no file, and the next run starts again.
       #
-      # The Action's own secrets come from sops: envs/provision.enc.env
-      # (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID; BOX_HOST and DATABASE_HOST
-      # of the box), sealed to the repository's key. That key is the repository
+      # The Action's own secrets come from sops (CLOUDFLARE_API_TOKEN and
+      # CLOUDFLARE_ZONE_ID; BOX_HOST and DATABASE_HOST of the box). A
+      # repository we host carries none of them: the file is ours
+      # (envs/provision.enc.env in code_my_spec, published to hosted-workflows
+      # as provision.enc.env), opened by the key our runner keeps. A
+      # repository with a file of its own, envs/provision.enc.env, uses that,
+      # sealed to the repository's key. That key is the repository
       # secret PROVISION_AGE_KEY: an environment keyed on the Servers page has
       # its own SOPS_AGE_KEY, which shadows the repository's in this job. A
       # repository with no PROVISION_AGE_KEY falls back to SOPS_AGE_KEY, which
@@ -128,6 +132,7 @@ jobs:
           HOST: ${{ inputs.host }}
           REPO: ${{ github.repository }}
           REF: ${{ github.ref_name }}
+          PROVISION_FILE: https://raw.githubusercontent.com/Code-My-Spec/hosted-workflows/workflows-v1/provision.enc.env
         run: |
           set -euo pipefail
           file="envs/$DESTINATION.enc.env"
@@ -156,10 +161,22 @@ jobs:
               echo "::warning::$deploy_host does not resolve to $ip yet: point its A record at the box, or the deploy gets no certificate"
             fi
           else
-            # The Action's own secrets, with the repository's key.
-            (umask 077 && SOPS_AGE_KEY="${PROVISION_AGE_KEY:-$SOPS_AGE_KEY}" \
-              sops -d --input-type dotenv --output-type json envs/provision.enc.env > "$work/provision.json") ||
-              { echo "::error::envs/provision.enc.env does not decrypt: set the repository secret PROVISION_AGE_KEY to the key it is sealed to" >&2; exit 1; }
+            if [ -f envs/provision.enc.env ]; then
+              # The Action's own secrets, with the repository's key.
+              (umask 077 && SOPS_AGE_KEY="${PROVISION_AGE_KEY:-$SOPS_AGE_KEY}" \
+                sops -d --input-type dotenv --output-type json envs/provision.enc.env > "$work/provision.json") ||
+                { echo "::error::envs/provision.enc.env does not decrypt: set the repository secret PROVISION_AGE_KEY to the key it is sealed to" >&2; exit 1; }
+            else
+              # A repository with no file of its own, which is every one we
+              # host: ours, published beside these workflows, and opened by
+              # the key our runner keeps (sops reads ~/.config/sops/age/keys.txt).
+              # No secret of the repository opens it, so none is offered.
+              curl -fsSL -o "$work/provision.enc.env" "$PROVISION_FILE" ||
+                { echo "::error::no envs/provision.enc.env here and ours could not be fetched" >&2; exit 1; }
+              (umask 077 && env -u SOPS_AGE_KEY \
+                sops -d --input-type dotenv --output-type json "$work/provision.enc.env" > "$work/provision.json") ||
+                { echo "::error::this runner has no key for our provision file: a box of ours is provisioned from our runner only" >&2; exit 1; }
+            fi
             jq -r '.[] | tostring | split("\n")[] | select(. != "")' "$work/provision.json" |
               while IFS= read -r line; do echo "::add-mask::$line"; done
             own() { jq -r --arg k "$1" '.[$k] // empty' "$work/provision.json"; }
