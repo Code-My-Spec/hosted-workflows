@@ -46,7 +46,7 @@ jobs:
     # organisation that has our runners and says so (its CMS_CI_RUNNERS
     # variable is true); a repository in anyone else's account runs on a
     # GitHub-hosted one, on its own minutes.
-    runs-on: ${{ (github.repository_owner == 'Code-My-Spec' || vars.CMS_CI_RUNNERS == 'true') && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository_owner == 'Code-My-Spec' || github.repository_owner == 'code-my-spec-customer-repos' || vars.CMS_CI_RUNNERS == 'true') && fromJSON('["self-hosted", "cms-ci"]') || 'ubuntu-latest' }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 60
     permissions:
