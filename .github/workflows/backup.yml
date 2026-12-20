@@ -11,10 +11,8 @@
 # and proof: the bucket lower environments restore from, so they never read
 # this one.
 #
-# Called by the phoenix plugin's backup caller
-# (plugins/hosting/workflows/backup.yml), pinned to workflows-v1, which
-# publish-workflows.yml moves to main when this changes. Kept here so it can
-# move to a public Code-My-Spec actions repo as it is.
+# Called from an app's own repo by a short caller workflow, which names
+# the environment and passes its secrets on.
 #
 # The job runs on our own runner (the cms-ci label on cms-ci-1). Secrets come
 # from sops: the GitHub environment's one secret, SOPS_AGE_KEY, decrypts the

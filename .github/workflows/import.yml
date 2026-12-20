@@ -19,11 +19,8 @@
 # for an hour: the app mints it just before the dispatch, and the platform
 # key never leaves the app. It is masked before anything else runs.
 #
-# Called by the phoenix plugin's import caller
-# (plugins/hosting/workflows/import.yml), pinned to workflows-v1, which
-# publish-workflows.yml moves to main when this changes. Kept here, whole,
-# its SQL included, so it can move to a public Code-My-Spec actions repo as
-# it is, and reach a repo in another account as one file.
+# Called from an app's own repo by a short caller workflow. It is one whole
+# file, its SQL included, so a repo in another account can call it as it is.
 #
 # The job runs on our own runner (the cms-ci label on cms-ci-1). Secrets come
 # from sops: the GitHub environment's one secret, SOPS_AGE_KEY, decrypts the

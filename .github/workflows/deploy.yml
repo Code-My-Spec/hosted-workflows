@@ -2,10 +2,8 @@
 # the named destination (config/deploy.<environment>.yml in the calling repo).
 # kamal-proxy on the box owns :80/:443 and does its own TLS (proxy ssl).
 #
-# Called by the phoenix plugin's deploy caller
-# (plugins/hosting/workflows/deploy.yml), pinned to workflows-v1, which
-# publish-workflows.yml moves to main when this changes. Kept here so it can
-# move to a public Code-My-Spec actions repo as it is.
+# Called from an app's own repo by a short caller workflow, which names
+# the environment and passes its secrets on.
 #
 # This repo's own deploys run it the way a customer's do: cms-deploy.yml, the
 # plugin's caller installed here, calls it at workflows-v1 (dev on every push
