@@ -120,6 +120,9 @@ jobs:
         run: |
           set -euo pipefail
           decrypted="$RUNNER_TEMP/secrets.json"
+          identity="$RUNNER_TEMP/age.identity"
+          # Gone with this step: a runner that is shut down runs no later step, always() or not.
+          trap 'rm -f "$decrypted" "$identity"' EXIT
           (umask 077 && sops -d --input-type dotenv --output-type json "envs/$DESTINATION.enc.env" > "$decrypted")
           jq -r '.[] | tostring | split("\n")[] | select(. != "")' "$decrypted" |
             while IFS= read -r line; do echo "::add-mask::$line"; done
@@ -134,8 +137,6 @@ jobs:
           sealed=("envs/$DESTINATION"/*.age)
           if [ "${#sealed[@]}" -gt 0 ]; then
             command -v age >/dev/null || { echo "::error::age is not on the runner" >&2; exit 1; }
-            identity="$RUNNER_TEMP/age.identity"
-            trap 'rm -f "$identity"' EXIT
             (umask 077 && printf '%s\n' "$SOPS_AGE_KEY" > "$identity")
             for file in "${sealed[@]}"; do
               name="$(basename "$file" .age)"
@@ -179,9 +180,12 @@ jobs:
       # land before the readback does (issue deploy-swap-waits-for-build: the
       # swap inspected an intermediate manifest and was refused with "missing
       # the service label"), so this waits for it, and fails, swapping nothing,
-      # when it never comes.
+      # when it never comes. A prebuilt image labelled for another destination
+      # (one image name, a service of its own each) never comes to match, so it
+      # is built for this one.
       - name: image readback
         env:
+          PREBUILT: ${{ inputs.prebuilt }}
           KAMAL_REGISTRY_USERNAME: ${{ github.actor }}
           KAMAL_REGISTRY_PASSWORD: ${{ github.token }}
           DESTINATION: ${{ inputs.environment }}
@@ -205,6 +209,11 @@ jobs:
             if [ "$label" = "$service" ]; then
               echo "→ $image reads back whole, labelled service=$service"
               exit 0
+            fi
+            if [ "$PREBUILT" = true ] && [ -n "$label" ]; then
+              echo "→ $image was built for $label: building it for $service"
+              kamal build push -d "$DESTINATION" --version "$version"
+              PREBUILT=false
             fi
             sleep "${READBACK_INTERVAL:-5}"
           done
